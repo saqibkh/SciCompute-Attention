@@ -1,0 +1,83 @@
+name: CUDA kernel tests (simulated H100)
+
+# Optional, non-required check. Hosted runners have no GPU, so the device tests
+# in ci.yml skip themselves. This builds the CUDA kernels and runs the kernel
+# correctness tests on a simulated NVIDIA H100
+# (https://github.com/pantheongpu/pantheonsim). It is a functional simulator
+# with no timing model, so it complements real-GPU testing and does not
+# replace it.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "src/**"
+      - "include/**"
+      - "tests/**"
+      - "cmake/**"
+      - "CMakeLists.txt"
+      - ".github/workflows/gpu-sim.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cuda-sim:
+    name: CUDA 13.0, simulated H100
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          persist-credentials: false
+
+      - name: Set up the simulated GPU and CUDA toolkit
+        uses: pantheongpu/setup-pantheonsim@deff5781e8adfd83dec98dd5242dcbc96a564773 # v0.1.10
+        with:
+          gpu: nvidia/h100
+          cuda-toolkit: "13.0"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ninja-build libgtest-dev
+
+      - name: Clone SciComputeInfra
+        run: |
+          git clone --depth 1 \
+            "https://github.com/DeRuiChen258/SciComputeInfra.git" \
+            "${GITHUB_WORKSPACE}/../SciComputeInfra"
+
+      # The simulator runs PTX and needs a shared CUDA runtime.
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc \
+            -DCUDAToolkit_ROOT=/usr/local/cuda-13.0 \
+            -DCMAKE_CUDA_RUNTIME_LIBRARY=Shared \
+            -DSCI_ATTENTION_SCICOMPUTE_INFRA_ROOT="${GITHUB_WORKSPACE}/../SciComputeInfra" \
+            -DSCI_ATTENTION_ARCH=90 \
+            -DSCI_ATTENTION_BUILD_BENCHMARKS=OFF \
+            -DSCI_ATTENTION_BUILD_EXAMPLES=OFF \
+            -DSCI_ATTENTION_BUILD_PYTHON=OFF
+
+      - name: Build
+        run: vgpu run --preload cmake --build build -j3
+
+      - name: Run kernel tests
+        run: |
+          fail=0
+          for t in test_naive_correctness test_tiled_correctness test_flash_correctness test_decode_correctness; do
+            echo "::group::$t"
+            timeout -s KILL 600 vgpu run --counters ./build/tests/kernel/$t \
+              > "$t.out" 2> "$t.err" || { echo "FAILED: $t exit $?"; fail=1; }
+            cat "$t.out"; echo "--- stderr"; cat "$t.err"
+            echo "::endgroup::"
+          done
+          exit $fail
